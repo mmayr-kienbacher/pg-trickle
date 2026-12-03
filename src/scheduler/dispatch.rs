@@ -1233,6 +1233,66 @@ pub(super) fn parallel_dispatch_tick(
                 state.unit_states.len()
             );
         }
+    } else {
+        // One long refresh must not hold every unrelated chain: a unit that
+        // already ran in this wave would otherwise wait for the slowest unit
+        // of the whole database (head-of-line blocking). Reset each weakly
+        // connected component that has no unit in flight, exactly as the full
+        // reset above would; components containing an in-flight unit (its
+        // upstreams and downstreams) keep their wave. is_unit_due() still
+        // gates the next dispatch.
+        let mut busy: HashSet<ExecutionUnitId> = HashSet::new();
+        let mut stack: Vec<ExecutionUnitId> = state
+            .unit_states
+            .iter()
+            .filter(|(_, us)| us.inflight_job_id.is_some())
+            .map(|(&uid, _)| uid)
+            .collect();
+        while let Some(uid) = stack.pop() {
+            if !busy.insert(uid) {
+                continue;
+            }
+            stack.extend(eu_dag.get_upstream_units(uid));
+            stack.extend(eu_dag.get_downstream_units(uid));
+        }
+        let mut seen: HashSet<ExecutionUnitId> = busy.clone();
+        let ids: Vec<ExecutionUnitId> = state.unit_states.keys().copied().collect();
+        let mut reset = 0usize;
+        for start in ids {
+            if seen.contains(&start) {
+                continue;
+            }
+            let mut component = Vec::new();
+            let mut stack = vec![start];
+            while let Some(uid) = stack.pop() {
+                if !seen.insert(uid) {
+                    continue;
+                }
+                component.push(uid);
+                stack.extend(eu_dag.get_upstream_units(uid));
+                stack.extend(eu_dag.get_downstream_units(uid));
+            }
+            let any_done = component
+                .iter()
+                .any(|uid| state.unit_states.get(uid).is_some_and(|us| us.succeeded));
+            if !any_done {
+                continue;
+            }
+            for uid in component {
+                if let Some(us) = state.unit_states.get_mut(&uid) {
+                    us.succeeded = false;
+                    us.remaining_upstreams = eu_dag.get_upstream_units(uid).len();
+                    reset += 1;
+                }
+            }
+        }
+        if reset > 0 {
+            debug1!(
+                "pg_trickle: parallel dispatch — partial wave reset of {} idle unit(s), {} busy",
+                reset,
+                busy.len()
+            );
+        }
     }
 }
 

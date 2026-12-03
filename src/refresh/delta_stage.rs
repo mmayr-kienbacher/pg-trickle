@@ -6,6 +6,9 @@ use crate::version::Frontier;
 use pgrx::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+/// See stage_bounded_source (#1552).
+const MATERIALIZE_BOUNDED_WITH_FUTURE: bool = false;
+
 #[derive(Debug, Clone, Default)]
 pub struct DeltaStage {
     names: HashMap<u32, String>,
@@ -642,7 +645,15 @@ impl DeltaStage {
             )
         };
 
-        if !has_future {
+        // #1552: the inverse VIEW is also correct when post-bound rows already
+        // exist: every DVM statement reading it evaluates the live source and
+        // the post-bound CDC under one MVCC snapshot. That is the same race the
+        // no-future arm already tolerates when a writer commits after the probe,
+        // and post-bound TRUNCATE is rechecked by verify_and_cleanup_bounded_views().
+        // Materializing instead copies the whole source on every refresh, even
+        // when the DVM SQL never reads it (algebraic SUM/COUNT over a 1:1 stream
+        // table: 25.7 M rows, 14 ms -> 288 s per refresh).
+        if !has_future || !MATERIALIZE_BOUNDED_WITH_FUTURE {
             // Zero-copy lock-free inverse view. If concurrent writers commit
             // before or during MERGE, the view reverses those post-bound rows
             // inside MERGE's own MVCC snapshot. Post-bound TRUNCATE is checked

@@ -48,6 +48,41 @@ use crate::dag::{DiamondSchedulePolicy, NodeId, RefreshMode, Scc, StDag, StStatu
 thread_local! {
     static LAST_SUCCESSFUL_ALERT_EMISSION: RefCell<HashMap<(u32, i64, monitor::AlertEvent), u64>> =
         RefCell::new(HashMap::new());
+    /// Members of the running fused-chain job that have already completed their
+    /// refresh in this job's transaction (see `execute_worker_fused_chain`).
+    static FUSED_JOB_REFRESHED: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+}
+
+/// Scope of one fused-chain job: clears the set of refreshed members on entry
+/// and on every exit path.
+struct FusedJobScope;
+
+impl FusedJobScope {
+    fn enter() -> Self {
+        FUSED_JOB_REFRESHED.with(|members| members.borrow_mut().clear());
+        FusedJobScope
+    }
+
+    fn mark_refreshed(pgt_id: i64) {
+        FUSED_JOB_REFRESHED.with(|members| {
+            members.borrow_mut().insert(pgt_id);
+        });
+    }
+}
+
+impl Drop for FusedJobScope {
+    fn drop(&mut self) {
+        FUSED_JOB_REFRESHED.with(|members| members.borrow_mut().clear());
+    }
+}
+
+/// True when `pgt_id` was refreshed earlier in the fused-chain job that is
+/// running in this transaction. Its catalog row is then locked FOR UPDATE by
+/// this transaction (execute_scheduled_refresh, PB1) until commit, so no other
+/// session can be publishing to its change buffer: every row in the buffer is
+/// either committed or was written by this job.
+fn refreshed_in_current_fused_job(pgt_id: i64) -> bool {
+    FUSED_JOB_REFRESHED.with(|members| members.borrow().contains(&pgt_id))
 }
 
 fn reminder_due(last_emitted_ms: Option<u64>, now_ms: u64, interval_ms: u64) -> bool {
@@ -732,6 +767,10 @@ fn execute_worker_fused_chain(job: &SchedulerJob) -> RefreshOutcome {
     // #536: Use holdback-aware watermark for dynamic workers.
     let tick_watermark = job.tick_watermark_lsn.clone();
 
+    // Lets a downstream member read the delta that an upstream member published
+    // earlier in this job (see read_st_source_positions in execute_scheduled_refresh).
+    let _fused_scope = FusedJobScope::enter();
+
     // BOOT-4: Build gated-source set once for the whole group.
     let gated_oids = load_gated_source_oids();
 
@@ -823,6 +862,7 @@ fn execute_worker_fused_chain(job: &SchedulerJob) -> RefreshOutcome {
         match result {
             RefreshOutcome::Success => {
                 refreshed_count += 1;
+                FusedJobScope::mark_refreshed(pgt_id);
             }
             RefreshOutcome::RetryableFailure
             | RefreshOutcome::PermanentFailure
@@ -3567,6 +3607,13 @@ fn execute_scheduled_refresh(
                 // A protected FULL baseline reads the locked upstream's current
                 // contents, including same-tick changes above safe_bound (#1160).
                 // Only differential windows must retain the immutable tick cap.
+                // Exception: an upstream member refreshed earlier in the same
+                // fused-chain job. This transaction holds its catalog row lock,
+                // so no publication to its buffer can be in flight; the cap would
+                // only hide the delta it has just published and delay this
+                // consumer by a whole run of the chain.
+                let uncapped =
+                    full_baseline || refreshed_in_current_fused_job(upstream_pgt_id);
                 let lsn = Spi::get_one_with_args::<String>(
                     &format!(
                         "SELECT (CASE WHEN $2 THEN COALESCE(MAX(lsn), '0/0'::pg_lsn) \
@@ -3576,7 +3623,7 @@ fn execute_scheduled_refresh(
                         schema = change_schema_for_st,
                         id = upstream_pgt_id,
                     ),
-                    &[safe_bound.into(), full_baseline.into()],
+                    &[safe_bound.into(), uncapped.into()],
                 )
                 .map_err(|e| crate::error::PgTrickleError::CdcStateInvalid {
                     pgt_id: st.pgt_id,
